@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="ko">
 <head>
-<!-- BUILD_VERSION: 2026-12-08 13:59 KST -->
+<!-- BUILD_VERSION: 2026-12-08 15:35 KST -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, viewport-fit=cover">
 <title>HotChocoCre</title>
@@ -1276,36 +1276,105 @@ function buildPedigreeGraph(roots, useRefs){
     nodes.set(key, n);
     return n;
   }
-  function applyRefs(node){
-    if(!node.refKey) return;
-    refs.filter(r=>r.subjectKey===node.refKey).forEach(r=>applyRef(node, r));
+  const normName = (x)=>String(x||'').trim().replace(/\s+/g,' ');
+  /* 외부 혈통 참조에 적힌 이름(조상 이름, 이름만 있는 대상)은 '같은 개체'로 우선 취급한다.
+     → 어디서 부모 이름으로 나오든(출신 업체 표기가 달라도) 한 마리로 합치고, 같은 이름의 등록 개체가 있으면 그 개체로 이어 준다. */
+  /* 이름 → 외부 참조에 적힌 출신 업체들('' = 업체 안 적음) */
+  const refNames = new Map();
+  const addRefName = (nm, co)=>{ if(!nm) return; if(!refNames.has(nm)) refNames.set(nm, new Set()); refNames.get(nm).add((co||'').trim()); };
+  refs.forEach(r=>{
+    if(r.ancestorName) addRefName(normName(r.ancestorName), r.ancestorCompany);
+    const sk = String(r.subjectKey||'');
+    if(sk && !sk.startsWith('IND:') && !sk.startsWith('HAT:')) addRefName(normName(sk), r.subjectCompany);
+    else if(r.subjectLabel) addRefName(normName(r.subjectLabel), r.subjectCompany);
+  });
+  /* 이름만 있는 조상을 어떤 노드로 볼지: 외부 참조에 업체까지 적혀 있으면 이름+업체로, 업체 없이 적혀 있으면 이름만으로 합친다 */
+  function refMergeKey(nm, co){
+    const cos = refNames.get(nm);
+    if(!cos) return null;
+    const named = [...cos].filter(x=>x);
+    if(co && cos.has(co)) return 'NAME:'+nm+'|'+co;
+    if(cos.has('')) return 'NAME:'+nm+'|*';
+    if(!co && named.length===1) return 'NAME:'+nm+'|'+named[0];
+    return null; /* 업체가 서로 다르거나 모호 → 합치지 않고 '확인 필요'로 남김 */
   }
-  function ancestorNodeForRef(name){
-    const nm = (name||'').trim();
-    const ind = (state.individuals||[]).find(i=>(i.name||'').trim()===nm);
+  function findIndividualByName(nm){
+    return (state.individuals||[]).find(i=>normName(i.name)===nm) || null;
+  }
+  function applyRefs(node){
+    const keys = new Set();
+    if(node.refKey) keys.add(node.refKey);
+    if(node.kind==='entity' && node.ent && node.ent.name) keys.add(normName(node.ent.name)); /* 이름으로 적어둔 참조가 나중에 등록된 개체에도 적용되도록 */
+    if(node.kind==='named') keys.add(normName(node.label));
+    refs.filter(r=>keys.has(String(r.subjectKey||'')) || (String(r.subjectKey||'').indexOf(':')<0 && keys.has(normName(r.subjectKey))))
+      .filter(r=>{
+        /* 대상 업체를 적어둔 참조는, 업체가 다르게 적힌 같은 이름 조상에는 적용하지 않음 */
+        const sc = (r.subjectCompany||'').trim();
+        return !(node.kind==='named' && sc && node.company && node.company!==sc && node.key.slice(-2)!=='|*');
+      })
+      .forEach(r=>applyRef(node, r));
+  }
+  function ancestorNodeForRef(name, company){
+    const nm = normName(name);
+    const ind = findIndividualByName(nm);
     if(ind) return entityNode(ind);
-    return namedNode(nm, '');
+    return namedNode(nm, (company||'').trim());
+  }
+  function newVirtual(r){
+    return newNode('VIRT:'+(r.id||'r')+':'+(virtSeq++), '(중간 조상 미상)', 'virtual');
   }
   function applyRef(node, r){
-    /* generations: 조상=1세, 그 자식=2세 → 실제 부모-자식 연결 횟수는 generations-1 */
+    /* generations: 조상=1세, 그 자식=2세 → 실제 부모-자식 연결 횟수는 generations-1.
+       이미 입력된 부모가 있으면 그 계보를 따라 올라가서 빈 자리에 조상을 잇는다
+       (예: 렉스의 부가 아트록스로 입력돼 있고 '렉스 = 에코의 3세(부계)'면 아트록스의 부 자리에 에코). */
     const hops = Math.max(1, (parseInt(r.generations,10)||2) - 1);
-    let slot = null;
-    if((r.side==='sire'||r.side==='dam') && !node[r.side]) slot = r.side;
-    else if(!node.sire) slot = 'sire';
-    else if(!node.dam) slot = 'dam';
-    if(!slot){ notes.ignoredRefs.push(`${node.label} → ${r.ancestorName}`); return; }
-    const anc = ancestorNodeForRef(r.ancestorName);
-    let cur = node, curSlot = slot;
-    for(let i=1;i<hops;i++){
-      /* 중간 계보를 모르는 구간: 미상 중간 조상(부모 한쪽만 알고 다른 쪽은 미상)을 한 칸씩 둔다 */
-      const v = newNode('VIRT:'+(r.id||('r'+(virtSeq)))+':'+(virtSeq++), '(중간 조상 미상)', 'virtual');
-      cur[curSlot] = v.key; cur.estSlots[curSlot] = true;
-      cur = v; curSlot = 'sire';
+    const anc = ancestorNodeForRef(r.ancestorName, r.ancestorCompany);
+    if(anc.key===node.key){ notes.ignoredRefs.push(`${node.label} → ${r.ancestorName}`); return; }
+    let cur = node;
+    for(let step=1; step<=hops; step++){
+      const prefSide = (step===1 && (r.side==='sire'||r.side==='dam')) ? r.side : null;
+      if(step===hops){
+        if(cur.sire===anc.key || cur.dam===anc.key) return; /* 이미 그렇게 이어져 있음 */
+        let slot = null;
+        if(prefSide) slot = cur[prefSide] ? null : prefSide;
+        else slot = !cur.sire ? 'sire' : (!cur.dam ? 'dam' : null);
+        if(!slot){
+          /* 그 자리에 다른 조상이 있으면: 같은 이름이면 이미 같은 개체이므로 통과, 아니면 적용하지 않고 안내 */
+          notes.ignoredRefs.push(`${node.label} → ${r.ancestorName}`); return;
+        }
+        cur[slot] = anc.key; cur.estSlots[slot] = true;
+        return;
+      }
+      /* 중간 단계: 입력된 부모가 있으면 따라 올라가고, 없으면 '중간 조상 미상' 칸을 만든다 */
+      let side = prefSide;
+      if(side && cur[side]){ cur = nodes.get(cur[side]); continue; }
+      if(!side){
+        const has = ['sire','dam'].filter(sd=>cur[sd]);
+        if(has.length===1){ /* 한쪽만 입력: 계보를 모르는 쪽(빈 쪽)에 이어야 할지 알 수 없으니, 입력된 쪽 계보를 따라간다 */
+          cur = nodes.get(cur[has[0]]); continue;
+        }
+        if(has.length===2){ notes.ignoredRefs.push(`${node.label} → ${r.ancestorName} (부계/모계를 지정하면 반영돼요)`); return; }
+        side = 'sire';
+      }
+      const v = newVirtual(r);
+      cur[side] = v.key; cur.estSlots[side] = true;
+      cur = v;
     }
-    cur[curSlot] = anc.key; cur.estSlots[curSlot] = true;
   }
   function namedNode(name, company){
-    const nm = (name||'').trim(), co = (company||'').trim();
+    const nm = normName(name), co = (company||'').trim();
+    if(nm && refNames.has(nm)){
+      const ind = findIndividualByName(nm);
+      if(ind) return entityNode(ind);
+      const k = refMergeKey(nm, co);
+      if(k){
+        if(nodes.has(k)) return nodes.get(k);
+        const kc = k.slice(k.indexOf('|')+1);
+        const n = newNode(k, nm, 'named', { refKey: nm, company: kc==='*'?co:kc, refMerged:true });
+        applyRefs(n);
+        return n;
+      }
+    }
     const key = 'NAME:'+nm+'|'+co;
     if(nodes.has(key)) return nodes.get(key);
     const n = newNode(key, nm||'이름 미상', 'named', { refKey: nm, company: co });
@@ -4164,33 +4233,45 @@ function renderExternalLineageRefList(){
   return refs.map(r=>{
     const sideLabel = r.side==='sire' ? '부계 라인' : (r.side==='dam' ? '모계 라인' : '부계/모계 모름');
     return `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 2px;border-top:1px dashed var(--border);">
-      <div style="font-size:12.5px;color:var(--ink);"><b>${esc(r.subjectLabel)}</b> = <b>${esc(r.ancestorName)}</b>의 ${esc(r.generations)}세 (${esc(sideLabel)})</div>
-      <button type="button" onclick="deleteExternalLineageRef('${r.id}')" style="background:none;border:none;color:var(--danger);font-size:12px;cursor:pointer;padding:4px 8px;">삭제</button>
+      <div style="font-size:12.5px;color:var(--ink);min-width:0;"><b>${esc(r.subjectLabel)}</b>${r.subjectCompany?` <span style="color:var(--ink-faint);">(${esc(r.subjectCompany)})</span>`:''} = <b>${esc(r.ancestorName)}</b>${r.ancestorCompany?` <span style="color:var(--ink-faint);">(${esc(r.ancestorCompany)})</span>`:''}의 ${esc(r.generations)}세 (${esc(sideLabel)})</div>
+      <div style="display:flex;flex:none;">
+        <button type="button" onclick="openAddExternalLineageRefForm('${r.id}')" style="background:none;border:none;color:var(--ink-soft);font-size:12px;cursor:pointer;padding:4px 8px;">수정</button>
+        <button type="button" onclick="deleteExternalLineageRef('${r.id}')" style="background:none;border:none;color:var(--danger);font-size:12px;cursor:pointer;padding:4px 8px;">삭제</button>
+      </div>
     </div>`;
   }).join('');
 }
-function openAddExternalLineageRefForm(){
+function openAddExternalLineageRefForm(editId){
+  const r = editId ? (state.externalLineageRefs||[]).find(x=>x.id===editId) : null;
+  const v = (k)=>esc(r && r[k]!=null ? String(r[k]) : '');
   const body = `
-    <form id="ext-lineage-form" onsubmit="event.preventDefault(); saveExternalLineageRef();">
-      <label class="field full"><span>대상 이름</span><input name="subjectName" required placeholder="예: 제트 또는 크리스마스"></label>
+    <form id="ext-lineage-form" onsubmit="event.preventDefault(); saveExternalLineageRef('${r?r.id:''}');">
+      <div class="form-grid">
+        <label class="field"><span>대상 이름</span><input name="subjectName" required placeholder="예: 제트" value="${v('subjectLabel')}"></label>
+        <label class="field"><span>대상 출신 업체</span><input name="subjectCompany" placeholder="아는 경우만" value="${v('subjectCompany')}"></label>
+      </div>
       <div class="readonly-note" style="margin-top:-8px;">등록된 개체 이름과 정확히 같으면 그 개체에 연결되고, 아니면 '이름만 아는 조상'으로 저장돼서 나중에 그 이름이 부모로 등장하는 곳마다 자동으로 이어져요.</div>
       <div class="form-grid">
-        <label class="field full"><span>알려진 조상 이름</span><input name="ancestorName" required placeholder="예: 짐"></label>
-        <label class="field"><span>몇 세대인지</span><input type="number" name="generations" min="2" value="2" required></label>
-        <label class="field"><span>부계/모계 (아는 경우만)</span><select name="side"><option value="">모름</option><option value="sire">부계 라인</option><option value="dam">모계 라인</option></select></label>
+        <label class="field"><span>알려진 조상 이름</span><input name="ancestorName" required placeholder="예: 짐" value="${v('ancestorName')}"></label>
+        <label class="field"><span>조상 출신 업체</span><input name="ancestorCompany" placeholder="아는 경우만" value="${v('ancestorCompany')}"></label>
+        <label class="field"><span>몇 세대인지</span><input type="number" name="generations" min="2" value="${r?v('generations'):'2'}" required></label>
+        <label class="field"><span>부계/모계 (아는 경우만)</span><select name="side"><option value="">모름</option><option value="sire" ${r&&r.side==='sire'?'selected':''}>부계 라인</option><option value="dam" ${r&&r.side==='dam'?'selected':''}>모계 라인</option></select></label>
       </div>
       <div class="readonly-note" style="margin-top:-8px;">조상 본인이 1세, 그 자식이 2세, 손주가 3세... 예를 들어 "짐의 손주가 제트다"면 제트는 3세예요. 실제 위험도 계산에는 이 값에서 자동으로 1을 뺀 세대 차이(칸 수)가 쓰여요.</div>
       <div class="readonly-note" style="margin-top:-8px;">예) "제트는 짐의 손주(3세)" → 대상: 제트 / 조상: 짐 / 몇 세: 3<br>예) "크리스마스의 부가 짐"(직접 자식=2세) → 대상: 크리스마스 / 조상: 짐 / 몇 세: 2 / 부계</div>
+      <div class="readonly-note" style="margin-top:-8px;">출신 업체는 비워도 돼요. 비우면 같은 이름은 업체와 상관없이 같은 개체로 이어지고, 적으면 이름과 업체가 같은 조상끼리만 이어져요(이름이 같은 다른 개체가 있을 때 구분용).</div>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" onclick="closeModal()">취소</button>
-        <button type="submit" class="btn btn-primary">추가</button>
+        <button type="submit" class="btn btn-primary">${r?'저장':'추가'}</button>
       </div>
     </form>
   `;
-  openModal('외부 혈통 참조 추가', body);
+  openModal(r ? '외부 혈통 참조 수정' : '외부 혈통 참조 추가', body);
 }
-async function saveExternalLineageRef(){
+async function saveExternalLineageRef(editId){
   const fd = new FormData(document.getElementById('ext-lineage-form'));
+  const subjectCompany = (fd.get('subjectCompany')||'').trim();
+  const ancestorCompany = (fd.get('ancestorCompany')||'').trim();
   const subjectName = (fd.get('subjectName')||'').trim();
   const ancestorName = (fd.get('ancestorName')||'').trim();
   const generations = Math.max(2, parseInt(fd.get('generations'),10) || 2);
@@ -4199,10 +4280,10 @@ async function saveExternalLineageRef(){
   const subjectKey = resolveLineageSubjectKey(subjectName);
   if(!subjectKey) return;
   if(!state.externalLineageRefs) state.externalLineageRefs = [];
-  state.externalLineageRefs.push({
-    id: 'ext'+Date.now().toString(36)+Math.random().toString(36).slice(2,5),
-    subjectKey, subjectLabel: subjectName, ancestorName, generations, side
-  });
+  const fields = { subjectKey, subjectLabel: subjectName, subjectCompany, ancestorName, ancestorCompany, generations, side };
+  const existing = editId ? state.externalLineageRefs.find(x=>x.id===editId) : null;
+  if(existing){ Object.assign(existing, fields); }
+  else state.externalLineageRefs.push(Object.assign({ id: 'ext'+Date.now().toString(36)+Math.random().toString(36).slice(2,5) }, fields));
   closeModal();
   await persistAndRender();
 }
@@ -5055,7 +5136,7 @@ async function exportExcelBackup(){
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(hRows), '해칭개체');
 
     const refRows = (state.externalLineageRefs||[]).map(r=>({
-      '대상': r.subjectLabel||'', '알려진조상': r.ancestorName||'', '몇세대인지': r.generations||'',
+      '대상': r.subjectLabel||'', '대상출신업체': r.subjectCompany||'', '알려진조상': r.ancestorName||'', '조상출신업체': r.ancestorCompany||'', '몇세대인지': r.generations||'',
       '부계모계': r.side==='sire'?'부계':(r.side==='dam'?'모계':'모름')
     }));
     if(refRows.length>0){
@@ -5590,7 +5671,7 @@ async function exportCardAsPDF(data, opts){
    초기화
 ===================================================================== */
 /* ---------------- 새 버전 확인(캐시 우회) ---------------- */
-const APP_BUILD_VERSION = '2026-12-08 13:59 KST';
+const APP_BUILD_VERSION = '2026-12-08 15:35 KST';
 async function checkForNewVersion(){
   try{
     const res = await fetch(location.href, { cache: 'no-store' });
